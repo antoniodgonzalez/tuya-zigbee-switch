@@ -187,6 +187,8 @@
 
 // Commands
 
+#define ZCL_CMD_GLOBAL_REPORT_ATTRIBUTES    0x0A
+
 // OnOff Cluster
 
 #define ZCL_CMD_ONOFF_OFF                      0x00

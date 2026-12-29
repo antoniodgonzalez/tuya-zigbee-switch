@@ -91,6 +91,10 @@ void hal_zigbee_init(hal_zigbee_endpoint *ep_list, uint8_t ep_count) {
     }
 }
 
+void hal_zigbee_get_eui64(uint8_t address[8]) {
+    memset(address, 0, 8);
+}
+
 hal_zigbee_network_status_t hal_zigbee_get_network_status(void) {
     return network_status;
 }

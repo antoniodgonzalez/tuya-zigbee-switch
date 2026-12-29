@@ -213,6 +213,10 @@ sl_zigbee_af_status_t sl_zigbee_af_external_attribute_write_cb(
 
 static bool network_steering_in_progress = false;
 
+void hal_zigbee_get_eui64(uint8_t address[8]) {
+    memcpy(address, sl_zigbee_get_eui64(), 8);
+}
+
 hal_zigbee_network_status_t hal_zigbee_get_network_status() {
     sl_zigbee_network_status_t ns = sl_zigbee_af_network_state();
 

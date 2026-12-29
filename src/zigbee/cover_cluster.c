@@ -33,6 +33,12 @@
 // walks away without stopping the motor.
 #define MANUAL_MODE_TIMEOUT_MS    300000
 
+#define COVER_REPORT_RETRY_MS           2000
+#define COVER_REPORT_MOVING_MS         10000
+#define COVER_REPORT_ACTIVE_SPREAD_MS   1000
+#define COVER_REPORT_IDLE_MS          300000
+#define COVER_REPORT_IDLE_SPREAD_MS    60000
+
 static zigbee_cover_cluster *      cover_cluster_by_endpoint[10];
 static zigbee_cover_cluster_config nv_config_buffer;
 
@@ -104,7 +110,7 @@ uint16_t cover_to_motor_position(zigbee_cover_cluster *cluster, uint8_t cover_po
     return closed_deadzone_bp + (cover_pos * effective_bp) / 100;
 }
 
-void cover_update_position(zigbee_cover_cluster *cluster) {
+static void cover_update_motor_position(zigbee_cover_cluster *cluster) {
     if (cluster->moving == ZCL_ATTR_WINDOW_COVERING_MOVING_STOPPED) {
         return;
     }
@@ -132,7 +138,10 @@ void cover_update_position(zigbee_cover_cluster *cluster) {
                                       (uint16_t)motor_position_delta;
         }
     }
+}
 
+static void cover_update_position(zigbee_cover_cluster *cluster) {
+    cover_update_motor_position(cluster);
     uint8_t new_cover_pos = motor_to_cover_position(cluster);
     if (new_cover_pos != cluster->position) {
         cluster->position = new_cover_pos;
@@ -169,6 +178,68 @@ void cover_update_handler(void *arg) {
 }
 
 // ============================================================================
+// Send direction and position together, even if the percentage did not change.
+static void cover_report_state(const zigbee_cover_cluster *cluster) {
+    if (hal_zigbee_get_network_status() != HAL_ZIGBEE_NETWORK_JOINED) {
+        return;
+    }
+
+    const uint16_t lift = ZCL_ATTR_WINDOW_COVERING_CURRENT_POSITION_LIFT_PERCENTAGE;
+    const uint16_t moving = ZCL_ATTR_WINDOW_COVERING_MOVING;
+    const uint8_t payload[] = {
+        lift & 0xff, lift >> 8, ZCL_DATA_TYPE_UINT8, cluster->position,
+        moving & 0xff, moving >> 8, ZCL_DATA_TYPE_ENUM8, cluster->moving,
+    };
+    const hal_zigbee_cmd report = {
+        .endpoint            = cluster->endpoint,
+        .profile_id          = ZCL_HA_PROFILE,
+        .cluster_id          = ZCL_CLUSTER_WINDOW_COVERING,
+        .command_id          = ZCL_CMD_GLOBAL_REPORT_ATTRIBUTES,
+        .direction           = HAL_ZIGBEE_DIR_SERVER_TO_CLIENT,
+        .disable_default_rsp = 1,
+        .payload             = payload,
+        .payload_len         = sizeof(payload),
+    };
+    hal_zigbee_send_cmd_to_bindings(&report);
+}
+
+static void cover_schedule_report(zigbee_cover_cluster *cluster, uint32_t delay,
+                                  uint32_t spread) {
+    // Stagger traffic when several shutters move or reconnect together.
+    uint8_t address[8];
+    hal_zigbee_get_eui64(address);
+    uint32_t offset = address[0] | ((uint32_t)address[1] << 8);
+    offset += cluster->cover_idx * 1739;
+    hal_tasks_schedule(&cluster->report_task, delay + offset % spread);
+}
+
+void cover_queue_state_refresh(zigbee_cover_cluster *cluster) {
+    // A network status callback can arrive before the cover is initialized.
+    if (!cluster->report_task.handler) {
+        return;
+    }
+
+    hal_tasks_unschedule(&cluster->report_task);
+    cover_schedule_report(cluster, COVER_REPORT_RETRY_MS, COVER_REPORT_ACTIVE_SPREAD_MS);
+}
+
+static void cover_report_transition(zigbee_cover_cluster *cluster) {
+    cover_report_state(cluster);
+    cover_queue_state_refresh(cluster);
+}
+
+static void cover_report_handler(void *arg) {
+    zigbee_cover_cluster *cluster = arg;
+    // Sample the current attributes; a retry may now be for a different movement.
+    cover_report_state(cluster);
+    if (cluster->moving == ZCL_ATTR_WINDOW_COVERING_MOVING_STOPPED) {
+        cover_schedule_report(cluster, COVER_REPORT_IDLE_MS, COVER_REPORT_IDLE_SPREAD_MS);
+    } else {
+        cover_schedule_report(cluster, COVER_REPORT_MOVING_MS, COVER_REPORT_ACTIVE_SPREAD_MS);
+    }
+}
+
+// ============================================================================
 // Movement Control
 // ============================================================================
 
@@ -180,6 +251,34 @@ void cover_update_handler(void *arg) {
  */
 static bool cover_is_manual_mode(const zigbee_cover_cluster *cluster) {
     return cluster->open_time == 0 && cluster->close_time == 0;
+}
+
+static void cover_finish_movement(zigbee_cover_cluster *cluster, bool reached_target) {
+    if (cluster->moving == ZCL_ATTR_WINDOW_COVERING_MOVING_STOPPED) {
+        return;
+    }
+
+    cover_cancel_movement_tasks(cluster);
+    if (reached_target) {
+        cluster->motor_position = cluster->target_motor_position;
+    } else {
+        cover_update_motor_position(cluster);
+    }
+    relay_off(cluster->close_relay);
+    relay_off(cluster->open_relay);
+    cluster->last_switch_time = hal_millis();
+    cluster->moving           = ZCL_ATTR_WINDOW_COVERING_MOVING_STOPPED;
+    uint8_t previous_position = cluster->position;
+    cluster->position         = motor_to_cover_position(cluster);
+    cover_report_transition(cluster);
+
+    // Keep the stack's configured reporting in sync with the final values.
+    if (previous_position != cluster->position) {
+        hal_zigbee_notify_attribute_changed(cluster->endpoint, ZCL_CLUSTER_WINDOW_COVERING,
+                                            ZCL_ATTR_WINDOW_COVERING_CURRENT_POSITION_LIFT_PERCENTAGE);
+    }
+    hal_zigbee_notify_attribute_changed(cluster->endpoint, ZCL_CLUSTER_WINDOW_COVERING,
+                                        ZCL_ATTR_WINDOW_COVERING_MOVING);
 }
 
 /**
@@ -201,13 +300,16 @@ void cover_execute_action(zigbee_cover_cluster *cluster, cover_action_t action) 
         return;
     }
 
-    // If we're already at the target position, there's no need to move or update attributes.
+    // A repeat command can come from a controller that missed the last report.
     if (action == cluster->motor_position) {
+        if (cluster->moving == ZCL_ATTR_WINDOW_COVERING_MOVING_STOPPED) {
+            cover_queue_state_refresh(cluster);
+        }
         return;
     }
 
-    // If we're already stopped, no need to toggle relays or update attributes.
-    if (action == COVER_ACTION_STOP && cluster->moving == ZCL_ATTR_WINDOW_COVERING_MOVING_STOPPED) {
+    if (action == COVER_ACTION_STOP) {
+        cover_finish_movement(cluster, false);
         return;
     }
 
@@ -218,23 +320,12 @@ void cover_execute_action(zigbee_cover_cluster *cluster, cover_action_t action) 
         cover_update_position(cluster);
     }
 
-    // Handle the stop case
-    if (action == COVER_ACTION_STOP) {
-        relay_off(cluster->close_relay);
-        relay_off(cluster->open_relay);
-        cluster->last_switch_time = hal_millis();
-        cluster->moving           = ZCL_ATTR_WINDOW_COVERING_MOVING_STOPPED;
-        hal_zigbee_notify_attribute_changed(cluster->endpoint,
-                                            ZCL_CLUSTER_WINDOW_COVERING,
-                                            ZCL_ATTR_WINDOW_COVERING_MOVING);
-        return;
-    }
-
     // Update relays if necessary.
     uint8_t direction = (action > cluster->motor_position)
         ? ZCL_ATTR_WINDOW_COVERING_MOVING_OPENING
         : ZCL_ATTR_WINDOW_COVERING_MOVING_CLOSING;
-    if (direction != cluster->moving) {
+    bool direction_changed = direction != cluster->moving;
+    if (direction_changed) {
         relay_t *open_relay  = cluster->motor_reversal ? cluster->close_relay : cluster->open_relay;
         relay_t *close_relay = cluster->motor_reversal ? cluster->open_relay : cluster->close_relay;
         if (direction == ZCL_ATTR_WINDOW_COVERING_MOVING_OPENING) {
@@ -267,6 +358,9 @@ void cover_execute_action(zigbee_cover_cluster *cluster, cover_action_t action) 
                                             ZCL_CLUSTER_WINDOW_COVERING,
                                             ZCL_ATTR_WINDOW_COVERING_CURRENT_POSITION_LIFT_PERCENTAGE);
         hal_tasks_schedule(&cluster->stop_task, MANUAL_MODE_TIMEOUT_MS);
+        if (direction_changed) {
+            cover_report_transition(cluster);
+        }
         return;
     }
 
@@ -290,23 +384,13 @@ void cover_execute_action(zigbee_cover_cluster *cluster, cover_action_t action) 
 
     hal_tasks_schedule(&cluster->stop_task, duration_ms);
     cover_schedule_next_update(cluster);
+    if (direction_changed) {
+        cover_report_transition(cluster);
+    }
 }
 
 void cover_auto_stop_handler(void *arg) {
-    zigbee_cover_cluster *cluster = (zigbee_cover_cluster *)arg;
-
-    cover_execute_action(cluster, COVER_ACTION_STOP);
-
-    // Snap exactly to target
-    cluster->motor_position = cluster->target_motor_position;
-
-    uint8_t new_cover_pos = motor_to_cover_position(cluster);
-    if (new_cover_pos != cluster->position) {
-        cluster->position = new_cover_pos;
-        hal_zigbee_notify_attribute_changed(cluster->endpoint,
-                                            ZCL_CLUSTER_WINDOW_COVERING,
-                                            ZCL_ATTR_WINDOW_COVERING_CURRENT_POSITION_LIFT_PERCENTAGE);
-    }
+    cover_finish_movement(arg, true);
 }
 
 void cover_defer_action(zigbee_cover_cluster *cluster, cover_action_t action, uint32_t delay) {
@@ -329,12 +413,13 @@ void cover_dispatch_action(zigbee_cover_cluster *cluster, cover_action_t action)
 
     uint32_t elapsed = hal_millis() - cluster->last_switch_time;
     if (action == COVER_ACTION_STOP) {
-        // If already stopped, no action is needed. Cancel any pending deferred action.
+        // Confirm the stopped state and cancel any deferred movement.
         if (cluster->moving == ZCL_ATTR_WINDOW_COVERING_MOVING_STOPPED) {
             if (cluster->pending_action != COVER_ACTION_NONE) {
                 hal_tasks_unschedule(&cluster->delay_task);
                 cluster->pending_action = COVER_ACTION_NONE;
             }
+            cover_queue_state_refresh(cluster);
             return;
         }
 
@@ -532,6 +617,10 @@ void cover_cluster_init(zigbee_cover_cluster *cluster) {
     hal_tasks_init(&cluster->update_task);
     cluster->update_task.handler = cover_update_handler;
     cluster->update_task.arg     = cluster;
+
+    hal_tasks_init(&cluster->report_task);
+    cluster->report_task.handler = cover_report_handler;
+    cluster->report_task.arg     = cluster;
 }
 
 void cover_cluster_add_to_endpoint(zigbee_cover_cluster *cluster, hal_zigbee_endpoint *endpoint) {

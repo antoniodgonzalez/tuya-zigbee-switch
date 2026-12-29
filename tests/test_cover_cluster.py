@@ -4,6 +4,7 @@ import pytest
 from client import StubProc
 from conftest import Device, MINIMUM_SWITCH_TIME_MS
 from zcl_consts import (
+    ZCL_CLUSTER_WINDOW_COVERING,
     ZCL_WINDOW_COVERING_MOVING_STOPPED,
     ZCL_WINDOW_COVERING_MOVING_OPENING,
     ZCL_WINDOW_COVERING_MOVING_CLOSING,
@@ -21,6 +22,139 @@ def cover_device() -> Device:
         yield d
     finally:
         p.stop()
+
+
+def assert_cover_report(d: Device, position: int, moving: int):
+    report = d.wait_for_cmd_send(1, ZCL_CLUSTER_WINDOW_COVERING, 0x0A)
+    # Two little-endian attribute records: lift (uint8) and moving (enum8).
+    assert report.data == bytes([0x08, 0, 0x20, position, 0, 0xFF, 0x30, moving])
+    assert d.zcl_list_cmds(1, ZCL_CLUSTER_WINDOW_COVERING) == [report]
+
+
+def test_report_after_overrun(cover_device: Device):
+    d = cover_device
+    d.zcl_cover_close(1)
+    assert_cover_report(d, 50, ZCL_WINDOW_COVERING_MOVING_CLOSING)
+    d.clear_events()
+    d.step_time(15000)
+    assert d.zcl_cover_get_position(1) == 0
+    reports = d.zcl_list_cmds(1, ZCL_CLUSTER_WINDOW_COVERING)
+    assert reports
+    assert all(report.data[-1] == ZCL_WINDOW_COVERING_MOVING_CLOSING for report in reports)
+    d.clear_events()
+    d.step_time(3000)
+    assert_cover_report(d, 0, ZCL_WINDOW_COVERING_MOVING_STOPPED)
+
+
+def test_report_snapped_target_when_timer_runs_late(cover_device: Device):
+    d = cover_device
+    d.zcl_cover_goto_position(1, 75)
+    assert_cover_report(d, 50, ZCL_WINDOW_COVERING_MOVING_OPENING)
+    d.clear_events()
+    d.step_time(2000)
+    d.wait_for_cmd_send(1, ZCL_CLUSTER_WINDOW_COVERING, 0x0A)
+    d.clear_events()
+    d.step_time(6100)  # Total elapsed time alone would give 77%.
+    assert_cover_report(d, 75, ZCL_WINDOW_COVERING_MOVING_STOPPED)
+
+
+def test_report_manual_stop_and_periodic_refresh(cover_device: Device):
+    d = cover_device
+    d.zcl_cover_open(1)
+    assert_cover_report(d, 50, ZCL_WINDOW_COVERING_MOVING_OPENING)
+    d.clear_events()
+    d.step_time(3000)
+    d.wait_for_cmd_send(1, ZCL_CLUSTER_WINDOW_COVERING, 0x0A)
+    d.clear_events()
+    d.zcl_cover_stop(1)
+    assert_cover_report(d, 60, ZCL_WINDOW_COVERING_MOVING_STOPPED)
+    d.clear_events()
+    d.step_time(2000)
+    assert_cover_report(d, 60, ZCL_WINDOW_COVERING_MOVING_STOPPED)
+    for _ in range(2):
+        d.clear_events()
+        d.step_time(290000)
+        assert not d.zcl_list_cmds(1, ZCL_CLUSTER_WINDOW_COVERING)
+        d.step_time(10000)
+        assert_cover_report(d, 60, ZCL_WINDOW_COVERING_MOVING_STOPPED)
+
+
+def test_report_reversal_after_relay_delay(cover_device: Device):
+    d = cover_device
+    d.zcl_cover_close(1)
+    assert_cover_report(d, 50, ZCL_WINDOW_COVERING_MOVING_CLOSING)
+    d.clear_events()
+    d.step_time(3000)
+    d.wait_for_cmd_send(1, ZCL_CLUSTER_WINDOW_COVERING, 0x0A)
+    d.clear_events()
+
+    d.zcl_cover_open(1)
+    assert_cover_report(d, 40, ZCL_WINDOW_COVERING_MOVING_STOPPED)
+    d.clear_events()
+    d.step_time(MINIMUM_SWITCH_TIME_MS)
+    assert_cover_report(d, 40, ZCL_WINDOW_COVERING_MOVING_OPENING)
+
+    # Changing the target in the same direction is not a new movement.
+    d.clear_events()
+    d.zcl_cover_goto_position(1, 75)
+    assert not d.zcl_list_cmds(1, ZCL_CLUSTER_WINDOW_COVERING)
+
+
+def test_report_retries_start_and_refreshes_during_travel(cover_device: Device):
+    d = cover_device
+    d.zcl_cover_open(1)
+    d.clear_events()
+    d.step_time(1900)
+    assert not d.zcl_list_cmds(1, ZCL_CLUSTER_WINDOW_COVERING)
+    d.step_time(100)
+    assert_cover_report(d, 56, ZCL_WINDOW_COVERING_MOVING_OPENING)
+
+    d.clear_events()
+    d.step_time(9900)
+    assert not d.zcl_list_cmds(1, ZCL_CLUSTER_WINDOW_COVERING)
+    d.step_time(100)
+    assert_cover_report(d, 89, ZCL_WINDOW_COVERING_MOVING_OPENING)
+
+
+def test_report_refreshes_after_rejoin(cover_device: Device):
+    d = cover_device
+    d.zcl_cover_close(1)
+    d.step_time(3000)
+    d.set_network(0)
+    d.clear_events()
+    d.zcl_cover_stop(1)
+    d.step_time(2000)
+    assert not d.zcl_list_cmds(1, ZCL_CLUSTER_WINDOW_COVERING)
+
+    d.set_network(1)
+    d.step_time(2000)
+    assert_cover_report(d, 40, ZCL_WINDOW_COVERING_MOVING_STOPPED)
+
+
+def test_report_stop_replaces_pending_start_retry(cover_device: Device):
+    d = cover_device
+    d.zcl_cover_open(1)
+    assert_cover_report(d, 50, ZCL_WINDOW_COVERING_MOVING_OPENING)
+    d.clear_events()
+    d.step_time(1500)
+    d.zcl_cover_stop(1)
+    assert_cover_report(d, 55, ZCL_WINDOW_COVERING_MOVING_STOPPED)
+    d.clear_events()
+
+    d.step_time(500)
+    assert not d.zcl_list_cmds(1, ZCL_CLUSTER_WINDOW_COVERING)
+    d.step_time(1500)
+    assert_cover_report(d, 55, ZCL_WINDOW_COVERING_MOVING_STOPPED)
+
+
+def test_report_boot_and_repeat_stop_without_moving(cover_device: Device):
+    d = cover_device
+    d.step_time(2000)
+    assert_cover_report(d, 50, ZCL_WINDOW_COVERING_MOVING_STOPPED)
+    d.clear_events()
+    d.zcl_cover_stop(1)
+    d.step_time(2000)
+    assert_cover_report(d, 50, ZCL_WINDOW_COVERING_MOVING_STOPPED)
 
 
 def test_cover_open(cover_device: Device):

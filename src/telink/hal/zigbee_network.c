@@ -141,6 +141,10 @@ void bdb_identify_callback(u8 endpoint, u16 srcAddr, u16 identifyTime) {
     // Not implemented
 }
 
+void hal_zigbee_get_eui64(uint8_t address[8]) {
+    zb_getLocalExtAddr(address);
+}
+
 hal_zigbee_network_status_t hal_zigbee_get_network_status(void) {
     if (zb_isDeviceJoinedNwk()) {
         return HAL_ZIGBEE_NETWORK_JOINED;

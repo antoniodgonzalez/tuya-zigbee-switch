@@ -53,6 +53,7 @@ typedef struct {
     hal_task_t           delay_task;
     hal_task_t           stop_task;
     hal_task_t           update_task;
+    hal_task_t           report_task;
 } zigbee_cover_cluster;
 
 void cover_cluster_add_to_endpoint(zigbee_cover_cluster *cluster, hal_zigbee_endpoint *endpoint);
@@ -60,6 +61,7 @@ void cover_cluster_add_to_endpoint(zigbee_cover_cluster *cluster, hal_zigbee_end
 void cover_open(zigbee_cover_cluster *cluster);
 void cover_close(zigbee_cover_cluster *cluster);
 void cover_stop(zigbee_cover_cluster *cluster);
+void cover_queue_state_refresh(zigbee_cover_cluster *cluster);
 
 void cover_cluster_callback_attr_write_trampoline(uint8_t endpoint, uint16_t attribute_id);
 

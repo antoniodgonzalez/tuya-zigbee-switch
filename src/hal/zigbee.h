@@ -76,6 +76,9 @@ void hal_zigbee_init(hal_zigbee_endpoint *endpoints, uint8_t endpoints_cnt);
  */
 hal_zigbee_network_status_t hal_zigbee_get_network_status(void);
 
+/** Copy the local IEEE address, least significant byte first. */
+void hal_zigbee_get_eui64(uint8_t address[8]);
+
 /** Function called when network status changes */
 typedef void (*hal_network_status_change_callback_t)(
     hal_zigbee_network_status_t new_status);

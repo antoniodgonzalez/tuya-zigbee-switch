@@ -389,6 +389,10 @@ void parse_config() {
     }
 
     hal_zigbee_init(endpoints, total_endpoints);
+    // The local IEEE address used to stagger reports is now available.
+    for (int index = 0; index < cover_clusters_cnt; index++) {
+        cover_queue_state_refresh(&cover_clusters[index]);
+    }
     while (cursor != (char *)device_config_str.data) {
         cursor--;
         if (*cursor == '\0') {
@@ -409,6 +413,9 @@ void network_indicator_on_network_status_change(
         network_indicator_connected(&network_indicator);
         update_switch_clusters();
         update_relay_clusters();
+        for (int index = 0; index < cover_clusters_cnt; index++) {
+            cover_queue_state_refresh(&cover_clusters[index]);
+        }
     } else {
         network_indicator_not_connected(&network_indicator);
     }
